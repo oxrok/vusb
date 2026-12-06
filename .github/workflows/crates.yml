@@ -1,0 +1,114 @@
+# crates.io: publishes vusb, then vusb-cli, when a release is published.
+#
+# A crate version cannot be replaced, only yanked, so the crates go out
+# when a person publishes the GitHub release, not on the tag
+# (docs/RELEASING.md). The job checks out the tag, not a branch: a patch
+# release tagged on a stable/X.Y branch publishes what that tag holds.
+# GitHub runs this file as the tagged commit has it, so a tag on a branch
+# without it starts nothing: run it by hand from main, with the tag.
+#
+# Trusted publishing: no token is stored. crates.io trusts this workflow
+# file of oxrok/vusb in the `crates-io` environment and gives the job a
+# token that lasts the job (rust-lang/crates-io-auth-action revokes it at
+# the end). Each crate's crates.io settings name this file and that
+# environment.
+#
+# A version already on crates.io is skipped, so a run started again after
+# vusb went out and vusb-cli failed publishes only vusb-cli. By hand:
+# Actions, crates.io, Run workflow, with the tag.
+name: crates.io
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The release tag to publish, such as v0.2.2
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crates-io
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      CARGO_TERM_COLOR: always
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+
+      # What rust-toolchain.toml pins. Neither crate needs a system library
+      # to build, as in ci.yml.
+      - run: rustup toolchain install
+
+      # The tag is v and the version of both crates, which take the
+      # workspace's; --locked fails if Cargo.lock does not have it.
+      - name: The tag is the version
+        run: |
+          version=${TAG#v}
+          metadata=$(cargo metadata --locked --no-deps --format-version 1)
+          wrong=$(jq -r --arg v "$version" \
+            '.packages[] | select(.version != $v) | "\(.name) \(.version)"' <<<"$metadata")
+          if [ -n "$wrong" ]; then
+            echo "the tag $TAG says $version, but:"
+            echo "$wrong"
+            exit 1
+          fi
+          jq -r '.packages[] | "\(.name) \(.version)"' <<<"$metadata"
+
+      # One token per crate: a trusted-publishing token lasts about 30
+      # minutes, and each publish builds its crate first, so one token for
+      # both could expire before vusb-cli goes out.
+      #
+      # A version on crates.io already is skipped (200); one that is not
+      # (404) is published. Any other answer, once curl's retries of a
+      # transient error are spent, stops the job rather than publish a
+      # version that may be there.
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth-vusb
+      - name: Publish vusb
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth-vusb.outputs.token }}
+          CRATE: vusb
+        run: |
+          version=${TAG#v}
+          code=$(curl -sS --retry 5 --retry-delay 5 -o /dev/null -w '%{http_code}' \
+            -A "vusb release workflow (https://github.com/oxrok/vusb)" \
+            "https://crates.io/api/v1/crates/$CRATE/$version")
+          case "$code" in
+            200) echo "$CRATE $version is on crates.io already" ;;
+            404) cargo publish --locked -p "$CRATE" ;;
+            *) echo "crates.io answered $code for $CRATE $version"; exit 1 ;;
+          esac
+
+      # vusb-cli depends on the vusb just published; cargo publish waited
+      # until the index had it.
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth-cli
+      - name: Publish vusb-cli
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth-cli.outputs.token }}
+          CRATE: vusb-cli
+        run: |
+          version=${TAG#v}
+          code=$(curl -sS --retry 5 --retry-delay 5 -o /dev/null -w '%{http_code}' \
+            -A "vusb release workflow (https://github.com/oxrok/vusb)" \
+            "https://crates.io/api/v1/crates/$CRATE/$version")
+          case "$code" in
+            200) echo "$CRATE $version is on crates.io already" ;;
+            404) cargo publish --locked -p "$CRATE" ;;
+            *) echo "crates.io answered $code for $CRATE $version"; exit 1 ;;
+          esac
