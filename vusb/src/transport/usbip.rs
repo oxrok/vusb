@@ -458,8 +458,8 @@ impl Server {
         // Answered at once, the unlink (nothing held: status 0) gives the
         // URB back, and the RET_SUBMIT that follows names a URB the kernel
         // no longer has, for which it drops the device ("cannot find a urb
-        // of seqnum"). An unlink of a seqnum above the highest submitted is
-        // so held until its submit comes, which is dropped, and answered
+        // of seqnum"). An unlink of nothing held, of a seqnum above the highest
+        // submitted, is so held until its submit comes, which is dropped, and answered
         // then: the kernel moves a URB to its sent list before it writes
         // the submit, so the RET_UNLINK finds it there.
         let mut highest: Option<u32> = None;
@@ -493,11 +493,14 @@ impl Server {
                     let produced = self.bus().submit(submit.urb());
                     self.deliver(&mut out, produced, &asked)?;
                 }
-                Ok(Pdu::Unlink { seqnum, target }) if highest.is_none_or(|h| after(target, h)) => {
-                    early.insert(target, seqnum);
-                }
                 Ok(Pdu::Unlink { seqnum, target }) => {
+                    // The bus is asked first: a URB it holds is answered at
+                    // once, however far the seqnums have moved on since.
                     let status = match self.bus().unlink(target) {
+                        Unlink::NotHeld if highest.is_none_or(|h| after(target, h)) => {
+                            early.insert(target, seqnum);
+                            continue;
+                        }
                         Unlink::NotHeld => 0,
                         Unlink::Cancelled => ECONNRESET,
                         Unlink::Completed(c) => {
