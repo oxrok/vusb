@@ -304,6 +304,11 @@ fn write_ret_submit_iso(
     out.write_all(&b)
 }
 
+/// Whether seqnum `a` comes after `b`, across a wrap of the counter.
+fn after(a: u32, b: u32) -> bool {
+    a.wrapping_sub(b).cast_signed() > 0
+}
+
 fn write_ret_unlink(out: &mut TcpStream, seqnum: u32, status: i32) -> io::Result<()> {
     let mut b = Vec::with_capacity(HEADER);
     b.extend_from_slice(&RET_UNLINK.to_be_bytes());
@@ -453,6 +458,18 @@ impl Server {
         // The packets of the isochronous URBs not answered yet, as the
         // host laid them out: its answer gives them back.
         let mut asked: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
+        // vhci-hcd can send a URB's CMD_UNLINK ahead of its CMD_SUBMIT: its
+        // sender writes the submits it has, then the unlinks, and a URB
+        // queued and unlinked between the two goes out in the wrong order.
+        // Answered at once, the unlink (nothing held: status 0) gives the
+        // URB back, and the RET_SUBMIT that follows names a URB the kernel
+        // no longer has, for which it drops the device ("cannot find a urb
+        // of seqnum"). An unlink of nothing held, of a seqnum above the highest
+        // submitted, is so held until its submit comes, which is dropped, and answered
+        // then: the kernel moves a URB to its sent list before it writes
+        // the submit, so the RET_UNLINK finds it there.
+        let mut highest: Option<u32> = None;
+        let mut early: HashMap<u32, u32> = HashMap::new();
         loop {
             if stop.load(Ordering::Relaxed) {
                 return Ok(());
@@ -465,6 +482,17 @@ impl Server {
                 .map_or(TICK, |due| due.saturating_duration_since(Instant::now()).min(TICK));
             match rx.recv_timeout(wait) {
                 Ok(Pdu::Submit(submit)) => {
+                    if highest.is_none_or(|h| after(submit.seqnum, h)) {
+                        highest = Some(submit.seqnum);
+                    }
+                    if let Some(unlink) = early.remove(&submit.seqnum) {
+                        self.comment(&format!(
+                            "URB {} unlinked ahead of its submit, which is dropped",
+                            submit.seqnum
+                        ));
+                        write_ret_unlink(&mut out, unlink, ECONNRESET)?;
+                        continue;
+                    }
                     if submit.devid != self.devid() {
                         self.bus().violation(&format!(
                             "URB for devid {:#010x}, the device is {:#010x}",
@@ -479,8 +507,13 @@ impl Server {
                     self.deliver(&mut out, produced, &mut asked)?;
                 }
                 Ok(Pdu::Unlink { seqnum, target }) => {
-                    asked.remove(&target);
+                    // The bus is asked first: a URB it holds is answered at
+                    // once, however far the seqnums have moved on since.
                     let status = match self.bus().unlink(target) {
+                        Unlink::NotHeld if highest.is_none_or(|h| after(target, h)) => {
+                            early.insert(target, seqnum);
+                            continue;
+                        }
                         Unlink::NotHeld => 0,
                         Unlink::Cancelled => ECONNRESET,
                         Unlink::Completed(c) => {
@@ -490,6 +523,7 @@ impl Server {
                             0
                         }
                     };
+                    asked.remove(&target);
                     write_ret_unlink(&mut out, seqnum, status)?;
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -775,6 +809,13 @@ mod tests {
         assert_eq!((r.command, r.seqnum, r.status), (RET_UNLINK, 8, ECONNRESET));
         s.write_all(&cmd_unlink(9, 6)).unwrap();
         assert_eq!(read_ret(&mut s, false).unwrap().status, 0);
+        // An unlink ahead of its submit, as vhci-hcd can send them: held
+        // until the submit comes, which is dropped, then answered as a
+        // cancel, and nothing more of that URB.
+        s.write_all(&cmd_unlink(52, 51)).unwrap();
+        s.write_all(&cmd_submit(51, devid, DIR_IN, 1, 64, None, &[])).unwrap();
+        let r = read_ret(&mut s, false).unwrap();
+        assert_eq!((r.command, r.seqnum, r.status), (RET_UNLINK, 52, ECONNRESET));
         // A device qualifier request stalls.
         s.write_all(&cmd_submit(
             10,
