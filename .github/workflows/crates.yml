@@ -30,8 +30,11 @@ on:
 permissions:
   contents: read
 
+# One run at a time per tag. A group per tag, not one for all: a run
+# waiting in a shared group is cancelled when a third one comes, and its
+# release would be left unpublished.
 concurrency:
-  group: crates-io
+  group: crates-io-${{ github.event.release.tag_name || inputs.tag }}
   cancel-in-progress: false
 
 jobs:

@@ -25,8 +25,10 @@ One pull request, `Release <version>`, against the branch the release
 comes from:
 
 - `Cargo.toml`: the workspace package's `version`. Both crates take it.
-  The `vusb` requirement in `vusb-cli/Cargo.toml` changes only when
-  `vusb-cli` needs something the older `vusb` does not have.
+- `vusb-cli/Cargo.toml`: the `vusb` requirement must accept the new
+  version, or cargo refuses the path dependency. A patch release can leave
+  it (`0.2.1` accepts 0.2.2); a minor release raises it (`0.3.0`). Raise it
+  too when `vusb-cli` needs what an older `vusb` does not have.
 - `Cargo.lock`: `cargo check`.
 - `CHANGELOG.md`: the `Unreleased` entries become
   `## <version> (YYYY-MM-DD)`, with a summary on top.
