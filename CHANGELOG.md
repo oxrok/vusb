@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.2 (2026-12-06)
+
+- usbip: an unlink that comes ahead of its submit is held until the submit
+  arrives, then the submit is dropped and the unlink answered with
+  `-ECONNRESET`. vhci-hcd writes the submits it has, then the unlinks, so
+  a URB queued and unlinked between the two went out in the wrong order;
+  the unlink was answered at once with status 0, which gave the URB back,
+  and the RET_SUBMIT that followed named a URB the kernel no longer had,
+  so vhci-hcd dropped the device ("cannot find a urb of seqnum").
+
 ## 0.2.1 (2026-11-05)
 
 - A second transaction log format, `fixture`, beside the default: the
